@@ -2,6 +2,10 @@ library(tidyverse)
 
 
 #----load trip schedule data from google sheets----
+
+
+sheet_name = '0.4' #which sheet in the google sheet should be loaded?
+
 library(googlesheets4)
 
 gs4_auth(email = FALSE, cache = FALSE,
@@ -9,7 +13,7 @@ gs4_auth(email = FALSE, cache = FALSE,
 
 schedule_df <- read_sheet(
   "https://docs.google.com/spreadsheets/d/1_uK-_hyLVkg2MFWS-8iTIfdCl7BAdpsPL8jZ5MvK_Eg/edit",
-  sheet = "0.3"
+  sheet = sheet_name
 )
 
 schedule_df <- schedule_df |>
@@ -31,7 +35,142 @@ schedule_sf <- schedule_df |>
          `Cumulative distance (km)` = round(`Cumulative distance (km)`,1)
   ) |>
   select(-`Distance (nm)`)
-  
+
+#---add tide data to schedule----
+# {
+#   #get tide data
+#   source('code/CHS tide data acquisition.R')
+#   
+#   #convert tide data to spatvector object
+#   tides_sf = st_as_sf(tide_station_data_df, coords = c('longitude', 'latitude'), crs = 4326) |>
+#     st_transform(3005)
+#   
+#   #set distance to search for points
+#   search_dist = 20000
+#   schedule_sf_proj = schedule_sf |> 
+#     st_transform(3005) |>
+#     select(`End location`, geometry) |>
+#     distinct()
+#   sched_buffer = schedule_sf_proj |> 
+#     st_buffer(search_dist) 
+#   
+#   lc_dir = paste0('data/least_cost_rad=',search_dist)
+#   if(!dir.exists(lc_dir)){dir.create(lc_dir)}
+#   
+#   #do least cost analysis for tide stations within search_dist of the sites in schedule_buffer
+#   library(terra)
+#   library(leastcostpath)
+#   
+#   for(i in 1:nrow(sched_buffer)){
+#     
+#     f = paste0(lc_dir,'/',sched_buffer$`End location`[i],'.csv')
+#     cat('\nChecking',f,', ',i,'/',nrow(sched_buffer),', ',format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+#     if(!file.exists(f)){
+#       
+#       sch = schedule_sf_proj[i,] |> vect()
+#       sb = sched_buffer[i,]
+#       station_candidates = tides_sf|>
+#         st_intersection(sb) |>
+#         select(id,officialName,geometry)|>
+#         distinct()|>
+#         vect()
+#       
+#       #if there are fewer than two station candidates, expand the buffer
+#       while(nrow(station_candidates) <= 1) {
+#         sb <- st_buffer(sb, 500)
+#         station_candidates <- tides_sf |>
+#           st_intersection(sb) |>
+#           select(id, officialName, geometry) |>
+#           distinct() |>
+#           vect()
+#       }
+#       
+#       #load bc land layer if necessary
+#       if(!exists('land_r')){
+#         library(bcmaps)
+#         
+#         bc = bc_bound_hres()
+#         
+#         vi_bbox = st_read('data/vi_bbox.geojson') |>
+#           st_transform(st_crs(bc))
+#         
+#         land_sf = st_intersection(bc, vi_bbox) |>
+#           st_transform(3005)
+#         
+#         land_spv = land_sf |> vect()
+#         dummy_r = rast(ext(land_spv), resolution = 10, crs = crs(land_spv)) #make dummy raster (res = 10m)
+#         land_r <<- rasterize(land_spv, dummy_r, 'OBJECTID') #rasterize using dummy
+#         land_r <<- extend(land_r, c(1, 0)) #add extra blank row to bottom of raster so that least cost analysis works properly
+#       }
+#       
+#       #subset land layer
+#       land_r_sub = crop(land_r, sb, mask=T)
+#       
+#       #turn subset land layer into resistance layer
+#       land_res_r = ifel(is.na(land_r_sub),1, NA)
+#       land_res_r = crop(land_res_r, sb, mask=T)
+#       
+#       #snap station points to nearest water cell
+#       {
+#         # assuming water = NA in land_r, invert to get a water raster
+#         water_r = ifel(is.na(land_r_sub), 1, NA)
+#         
+#         # function to snap a point to nearest non-NA cell
+#         snap_to_water = function(pt, r) {
+#           
+#           # convert point to cell index
+#           cell = cellFromXY(r, geom(pt)[, c("x", "y"), drop=F])
+#           
+#           if (!is.na(values(r)[cell])) return(pt)  # already in water, no snap needed
+#           
+#           # find nearest non-NA cell
+#           water_cells = which(!is.na(values(r)))
+#           water_xy    = xyFromCell(r, water_cells)
+#           pt_xy       = geom(pt)[, c("x", "y")]
+#           
+#           dists   = sqrt((water_xy[,1] - pt_xy[1])^2 + (water_xy[,2] - pt_xy[2])^2)
+#           nearest = water_xy[which.min(dists), ]
+#           
+#           vect(data.frame(x = nearest[1], y = nearest[2]), geom = c("x","y"), crs = crs(r))
+#         }
+#         
+#         # snap all points so that they sit in water (so that LCA works)
+#         station_snapped = do.call(rbind, lapply(1:nrow(station_candidates), function(j) {
+#           snap_to_water(station_candidates[j,], water_r)
+#         })) |> st_as_sf()
+#         
+#         sch_snapped = do.call(rbind, lapply(1:nrow(sch), function(j) {
+#           snap_to_water(sch[j,], water_r)
+#         })) |> st_as_sf()
+#       }
+#       
+#       #create cost surface
+#       cs = leastcostpath::create_cs(land_res_r)
+#       
+#       #find least cost paths
+#       lcp = leastcostpath::create_lcp(x = cs, origin = sch_snapped, destination = station_snapped, cost_distance = T)
+#       
+#       # lcp_proj = lcp |> st_transform(3005)
+#       lcp$officialName = station_candidates$officialName
+#       lcp$id = station_candidates$id
+#       lcp$`End location` = sched_buffer$`End location`[i]
+#       
+#       lcp_df = lcp |>
+#         st_drop_geometry() |>
+#         mutate(station_distance_m = cost * 10) |>
+#         select(officialName, id, `End location`, station_distance_m)
+#       
+#       write_csv(lcp_df,f)
+#     }
+#   }
+#   
+#   
+#   #reload least cost data
+#   library(vroom)
+#   fl = list.files(lc_dir,full.names = T)
+#   station_lc_df = vroom(fl)
+#   
+# }
 
 #----load other data----
 
@@ -87,7 +226,8 @@ bcmt_sf$popup <- unname(apply(bcmt_df, 1, make_popup))
       popup = ~paste0(
         "<b>", `End location`, "</b><br>",
         `End lat lon`, "<br>",
-        "Day ", `Trip day`, " — ", Date, "<br>",
+        "Day ", `Trip day`, '<br>',
+        Date, "<br>",
         `Daily agenda`
       ),
       radius = 6,
@@ -188,6 +328,10 @@ htmltools::save_html(combined, 'expedition_map.html')
 #automatically commit and push to github
 library(gert)
 
-git_add("expedition_map.html")
+git_pull()
+git_add(
+  #update html map
+  "expedition_map.html"
+  ,list.files(path = 'data', pattern = 'eelgrass_sampling_locations', full.names = T))
 git_commit("update map")
 git_push()

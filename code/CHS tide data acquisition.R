@@ -57,8 +57,9 @@ if(!file.exists(tides_f)){
   tide_station_data_df = lapply(1:nrow(vi_stations), function(i){
     
     station_id = vi_stations$id[i]
+    station_name = vi_stations$officialName[vi_stations$id == station_id]
     
-    cat('\nProcessing',i,',',station_id)
+    cat('\nProcessing',i,',',station_name)
     
     meta <- iwls_base |>
       req_url_path_append("stations", station_id, "metadata") |>
